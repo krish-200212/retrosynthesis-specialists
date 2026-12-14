@@ -265,5 +265,80 @@ class FulltextTests(unittest.TestCase):
             lit._fulltext_excerpt(b'<article><front><article-title>A paper</article-title></front></article>', 'oxidation', 1000)
 
 
+class LiteratureFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_503_falls_back_to_pubmed_and_passes_evidence_checks(self):
+        def fake_fetch(url, timeout):
+            if 'www.ebi.ac.uk' in url:
+                raise ValueError('Literature service returned HTTP 503')
+            if 'esearch.fcgi' in url:
+                return {'esearchresult': {'idlist': ['12345678']}}
+            if 'esummary.fcgi' in url:
+                return {'result': {'12345678': {
+                    'title': 'Vanillin synthesis via eugenol oxidation',
+                    'pubtype': ['Journal Article'],
+                    'articleids': [{'idtype': 'doi', 'value': '10.1021/jo00001a'}],
+                    'fulljournalname': 'J. Org. Chem.',
+                    'pubdate': '2024',
+                }}}
+            raise AssertionError('Unexpected URL: ' + url)
+
+        with patch.object(lit, '_fetch_json', side_effect=fake_fetch):
+            rows = await lit.search_literature('vanillin synthesis', limit=3, timeout_seconds=10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['id'], 'pmid:12345678')
+        self.assertEqual(rows[0]['doi'], '10.1021/jo00001a')
+        self.assertEqual(rows[0]['retrieval_scope'], 'retrieved_context')
+        lit.validate_evidence(rows)
+        citation = lit.assess_citations(
+            {'evidence_ids': [rows[0]['id']], 'reactions': [{'product': 'COc1cc(C=O)ccc1O', 'reactants': ['C=CCc1ccc(O)c(OC)c1']}]},
+            rows,
+        )
+        self.assertEqual(citation['status'], 'retrieved_context')
+
+    async def test_falls_back_through_openalex_then_crossref(self):
+        def fake_fetch_openalex(url, timeout):
+            if 'www.ebi.ac.uk' in url:
+                raise ValueError('Literature service returned HTTP 503')
+            if 'eutils.ncbi.nlm.nih.gov' in url:
+                raise OSError('PubMed unreachable')
+            if 'api.openalex.org' in url:
+                return {'results': [{
+                    'id': 'https://openalex.org/W123456789',
+                    'display_name': 'Catalytic oxidation of eugenol to vanillin',
+                    'type': 'article',
+                    'doi': 'https://doi.org/10.1000/oa.1',
+                    'abstract_inverted_index': {'Eugenol': [0], 'oxidation': [1], 'gives': [2], 'vanillin.': [3]},
+                }]}
+            raise AssertionError('Unexpected URL: ' + url)
+
+        with patch.object(lit, '_fetch_json', side_effect=fake_fetch_openalex):
+            rows = await lit.search_literature('vanillin synthesis', limit=3, timeout_seconds=10)
+        self.assertEqual(rows[0]['id'], 'openalex:W123456789')
+        self.assertIn('Eugenol oxidation gives vanillin.', rows[0]['excerpt'])
+
+        def fake_fetch_crossref(url, timeout):
+            if 'www.ebi.ac.uk' in url:
+                raise ValueError('Literature service returned HTTP 503')
+            if 'eutils.ncbi.nlm.nih.gov' in url or 'api.openalex.org' in url:
+                raise ValueError('Literature service returned HTTP 502')
+            if 'api.crossref.org' in url:
+                return {'message': {'items': [{
+                    'DOI': '10.1000/cr.1',
+                    'title': ['Vanillin process study'],
+                    'abstract': '<jats:p>Oxidation route.</jats:p>',
+                }]}}
+            raise AssertionError('Unexpected URL: ' + url)
+
+        with patch.object(lit, '_fetch_json', side_effect=fake_fetch_crossref):
+            rows = await lit.search_literature('vanillin synthesis', limit=3, timeout_seconds=10)
+        self.assertTrue(rows[0]['id'].startswith('crossref:'))
+        self.assertEqual(rows[0]['doi'], '10.1000/cr.1')
+
+    def test_unapproved_hosts_still_rejected(self):
+        for url in ('https://evil.example/works', 'http://api.openalex.org/works', 'https://api.crossref.org/other'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                lit._fetch_json(url, 5)
+
+
 if __name__ == '__main__':
     unittest.main()

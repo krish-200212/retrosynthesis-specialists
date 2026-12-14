@@ -85,6 +85,17 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result['action'], 'block')
         worker.assert_not_called()
 
+    def test_batch_and_stringified_deferred_submission_is_guarded_while_non_retro_allowed(self):
+        from retro_specialists.plugin import _default_retrosynthesis_guard
+        batch_args = {'calls': [
+            {'name': 'boltzmann_submit', 'arguments': {'job_name': 'forward_prediction', 'experiment_data': {}}},
+            {'name': 'boltzmann_submit', 'arguments': json.dumps({
+                'job_name': 'retrosynthesis', 'experiment_data': {'target_mol': 'CCO'}})},
+        ]}
+        self.assertEqual(_default_retrosynthesis_guard(tool_name='tool_call', args=batch_args)['action'], 'block')
+        non_retro = {'calls': [{'name': 'boltzmann_submit', 'arguments': {'job_name': 'forward_prediction'}}]}
+        self.assertIsNone(_default_retrosynthesis_guard(tool_name='tool_call', args=non_retro))
+
     def test_disabled_does_not_start_subprocess(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = Context(tmp)

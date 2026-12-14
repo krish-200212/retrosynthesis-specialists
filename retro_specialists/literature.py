@@ -26,6 +26,20 @@ from rdkit import Chem
 
 _HOST = 'www.ebi.ac.uk'
 _PATH = '/europepmc/webservices/rest/search'
+_PUBMED_HOST = 'eutils.ncbi.nlm.nih.gov'
+_PUBMED_ESEARCH_PATH = '/entrez/eutils/esearch.fcgi'
+_PUBMED_ESUMMARY_PATH = '/entrez/eutils/esummary.fcgi'
+_OPENALEX_HOST = 'api.openalex.org'
+_OPENALEX_PATH = '/works'
+_CROSSREF_HOST = 'api.crossref.org'
+_CROSSREF_PATH = '/works'
+_ALLOWED_SEARCH_ENDPOINTS = frozenset((
+    (_HOST, _PATH),
+    (_PUBMED_HOST, _PUBMED_ESEARCH_PATH),
+    (_PUBMED_HOST, _PUBMED_ESUMMARY_PATH),
+    (_OPENALEX_HOST, _OPENALEX_PATH),
+    (_CROSSREF_HOST, _CROSSREF_PATH),
+))
 _MAX_BODY = 1_048_576
 _FIELDS = frozenset(('id', 'title', 'url', 'doi', 'excerpt', 'retrieved_at',
     'sha256', 'source_kind', 'retrieval_scope', 'matching_reactions', 'reviewer', 'locator'))
@@ -157,16 +171,20 @@ def validate_evidence(records):
 
 
 def _fetch_bytes(url, timeout_seconds, maximum=_MAX_BODY):
-    """Fetch pinned Europe PMC search/full-text paths without redirects."""
+    """Fetch pinned literature search or Europe PMC full-text paths without redirects."""
     parsed = urlsplit(url)
-    fulltext = re.fullmatch(r'/europepmc/webservices/rest/PMC[0-9]+/fullTextXML', parsed.path)
-    if parsed.scheme != 'https' or parsed.netloc != _HOST or (parsed.path != _PATH and not fulltext):
+    fulltext = (parsed.netloc == _HOST
+                and re.fullmatch(r'/europepmc/webservices/rest/PMC[0-9]+/fullTextXML', parsed.path))
+    allowed = (parsed.netloc, parsed.path) in _ALLOWED_SEARCH_ENDPOINTS
+    if parsed.scheme != 'https' or (not allowed and not fulltext):
         raise ValueError('Unapproved literature endpoint')
     deadline = time.monotonic() + timeout_seconds
-    connection = http.client.HTTPSConnection(_HOST, timeout=timeout_seconds)
+    connection = http.client.HTTPSConnection(parsed.netloc, timeout=timeout_seconds)
     try:
-        connection.request('GET', parsed.path + '?' + parsed.query,
-            headers={'Accept': 'application/json', 'User-Agent': 'retro-specialists/0.3 research'})
+        path = parsed.path + ('?' + parsed.query if parsed.query else '')
+        connection.request('GET', path,
+            headers={'Accept': 'application/json', 'Accept-Encoding': 'identity',
+                     'User-Agent': 'retro-specialists/0.7 research'})
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('Literature retrieval deadline reached')
@@ -203,7 +221,8 @@ def _fetch_bytes(url, timeout_seconds, maximum=_MAX_BODY):
 
 
 def _fetch_json(url, timeout_seconds):
-    if urlsplit(url).path != _PATH:
+    parsed = urlsplit(url)
+    if parsed.scheme != 'https' or (parsed.netloc, parsed.path) not in _ALLOWED_SEARCH_ENDPOINTS:
         raise ValueError('Unapproved literature search endpoint')
     return json.loads(_fetch_bytes(url, timeout_seconds).decode('utf-8'))
 
@@ -440,12 +459,179 @@ def _record_from_hit(hit):
         matching_reactions=[], reviewer='', locator='')
 
 
+def _clean_doi(raw):
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    for prefix in ('https://doi.org/', 'http://doi.org/', 'doi:'):
+        if value.lower().startswith(prefix):
+            value = value[len(prefix):].strip()
+    if re.fullmatch(r'10\.\d{4,9}/[^\s]{1,280}', value):
+        return value
+    return None
+
+
+def _reconstruct_openalex_abstract(inverted_index):
+    if not isinstance(inverted_index, dict) or not inverted_index:
+        return ''
+    positions = []
+    for word, indices in inverted_index.items():
+        if not isinstance(word, str) or not isinstance(indices, list):
+            continue
+        for pos in indices:
+            if type(pos) is int and 0 <= pos < 5000:
+                positions.append((pos, word))
+            if len(positions) >= 2000:
+                break
+        if len(positions) >= 2000:
+            break
+    positions.sort(key=lambda item: item[0])
+    return ' '.join(word for _, word in positions)[:12000]
+
+
+def _search_pubmed_sync(query, limit, timeout_seconds):
+    deadline = time.monotonic() + timeout_seconds
+    search_url = 'https://' + _PUBMED_HOST + _PUBMED_ESEARCH_PATH + '?' + urlencode({
+        'db': 'pubmed', 'term': query, 'retmode': 'json', 'retmax': limit})
+    payload = _fetch_json(search_url, timeout_seconds)
+    esearch = payload.get('esearchresult') if isinstance(payload, dict) else None
+    ids = esearch.get('idlist') if isinstance(esearch, dict) else None
+    if not isinstance(ids, list):
+        raise ValueError('Malformed PubMed search response')
+    pmids = [str(item) for item in ids[:limit] if isinstance(item, (str, int)) and re.fullmatch(r'[0-9]{1,12}', str(item))]
+    if not pmids:
+        return []
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.2:
+        raise TimeoutError('Literature retrieval deadline reached')
+    summary_url = 'https://' + _PUBMED_HOST + _PUBMED_ESUMMARY_PATH + '?' + urlencode({
+        'db': 'pubmed', 'id': ','.join(pmids), 'retmode': 'json'})
+    summary = _fetch_json(summary_url, remaining)
+    result = summary.get('result') if isinstance(summary, dict) else None
+    if not isinstance(result, dict):
+        raise ValueError('Malformed PubMed summary response')
+    records, seen = [], set()
+    for pmid in pmids:
+        item = result.get(pmid)
+        if not isinstance(item, dict):
+            continue
+        pubtypes = item.get('pubtype') or []
+        if isinstance(pubtypes, list) and any('review' in str(t).lower() or 'editorial' in str(t).lower() for t in pubtypes):
+            continue
+        title = item.get('title')
+        if not isinstance(title, str) or not title.strip():
+            continue
+        title = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', title)).split())
+        if not title:
+            continue
+        doi = None
+        for aid in item.get('articleids') or []:
+            if isinstance(aid, dict) and aid.get('idtype') == 'doi':
+                doi = _clean_doi(aid.get('value'))
+                if doi:
+                    break
+        journal = item.get('fulljournalname') or item.get('source') or ''
+        pubdate = item.get('pubdate') or ''
+        excerpt = ' '.join(part for part in (str(journal).strip(), str(pubdate).strip()) if part)[:12000]
+        url = ('https://doi.org/' + quote(doi, safe='/') if doi else
+               'https://pubmed.ncbi.nlm.nih.gov/' + pmid + '/')
+        rid = 'pmid:' + pmid
+        if rid not in seen:
+            records.append(_make_record(id=rid, title=title[:2000], url=url, doi=doi,
+                excerpt=excerpt, retrieved_at=_timestamp(),
+                source_kind='publication_metadata', retrieval_scope='retrieved_context',
+                matching_reactions=[], reviewer='', locator=''))
+            seen.add(rid)
+    return records
+
+
+def _search_openalex_sync(query, limit, timeout_seconds):
+    url = 'https://' + _OPENALEX_HOST + _OPENALEX_PATH + '?' + urlencode({
+        'search': query, 'per-page': limit})
+    payload = _fetch_json(url, timeout_seconds)
+    hits = payload.get('results') if isinstance(payload, dict) else None
+    if not isinstance(hits, list):
+        raise ValueError('Malformed OpenAlex search response')
+    records, seen = [], set()
+    for hit in hits[:limit]:
+        if not isinstance(hit, dict):
+            continue
+        work_type = str(hit.get('type') or '').lower()
+        if 'review' in work_type or 'editorial' in work_type:
+            continue
+        title = hit.get('display_name') or hit.get('title')
+        if not isinstance(title, str) or not title.strip():
+            continue
+        title = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', title)).split())
+        if not title:
+            continue
+        raw_id = str(hit.get('id') or '').rsplit('/', 1)[-1]
+        if not re.fullmatch(r'W[0-9]{1,16}', raw_id):
+            continue
+        doi = _clean_doi(hit.get('doi'))
+        excerpt = _reconstruct_openalex_abstract(hit.get('abstract_inverted_index'))
+        url_str = ('https://doi.org/' + quote(doi, safe='/') if doi else
+                   'https://openalex.org/' + raw_id)
+        rid = 'openalex:' + raw_id
+        if rid not in seen:
+            records.append(_make_record(id=rid, title=title[:2000], url=url_str, doi=doi,
+                excerpt=excerpt, retrieved_at=_timestamp(),
+                source_kind='publication_metadata', retrieval_scope='retrieved_context',
+                matching_reactions=[], reviewer='', locator=''))
+            seen.add(rid)
+    return records
+
+
+def _search_crossref_sync(query, limit, timeout_seconds):
+    url = 'https://' + _CROSSREF_HOST + _CROSSREF_PATH + '?' + urlencode({
+        'query': query, 'rows': limit})
+    payload = _fetch_json(url, timeout_seconds)
+    message = payload.get('message') if isinstance(payload, dict) else None
+    hits = message.get('items') if isinstance(message, dict) else None
+    if not isinstance(hits, list):
+        raise ValueError('Malformed Crossref search response')
+    records, seen = [], set()
+    for hit in hits[:limit]:
+        if not isinstance(hit, dict):
+            continue
+        titles = hit.get('title')
+        title = titles[0] if isinstance(titles, list) and titles and isinstance(titles[0], str) else ''
+        title = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', title)).split())
+        if not title:
+            continue
+        doi = _clean_doi(hit.get('DOI'))
+        if not doi:
+            continue
+        abstract = hit.get('abstract') or ''
+        excerpt = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', str(abstract))).split())[:12000]
+        rid = 'crossref:' + sha256(doi.lower().encode('utf-8')).hexdigest()[:16]
+        if rid not in seen:
+            records.append(_make_record(id=rid, title=title[:2000],
+                url='https://doi.org/' + quote(doi, safe='/'), doi=doi,
+                excerpt=excerpt, retrieved_at=_timestamp(),
+                source_kind='publication_metadata', retrieval_scope='retrieved_context',
+                matching_reactions=[], reviewer='', locator=''))
+            seen.add(rid)
+    return records
+
+
+def _is_fallback_eligible(error):
+    if isinstance(error, (OSError, TimeoutError)):
+        return True
+    if isinstance(error, ValueError) and str(error).startswith('Literature service returned HTTP '):
+        return True
+    return False
+
+
 async def search_literature(query, limit=5, timeout_seconds=10, *, include_fulltext=False,
                             context_chars=6000, fulltext_timeout_seconds=8):
     """Search publication metadata; errors remain visible, empty hits are valid.
 
-    Query syntax belongs to Europe PMC. Molecular/user text is URL-encoded data,
-    never a command or a URL. No article links from responses are fetched.
+    Primary provider is Europe PMC. If Europe PMC is unavailable (HTTP error,
+    network error, or timeout) and time remains, falls back through pinned
+    public endpoints (PubMed E-utilities, OpenAlex, Crossref). Molecular/user
+    text is URL-encoded data, never a command or a URL. No article links from
+    responses are fetched.
     """
     _text(query, 'Literature query', 1000)
     if type(limit) is not int or not 1 <= limit <= 20:
@@ -461,7 +647,22 @@ async def search_literature(query, limit=5, timeout_seconds=10, *, include_fullt
     deadline = time.monotonic() + timeout_seconds
     url = 'https://' + _HOST + _PATH + '?' + urlencode({
         'query': query, 'format': 'json', 'resultType': 'core', 'pageSize': limit})
-    payload = await asyncio.to_thread(_fetch_json, url, timeout_seconds)
+    try:
+        payload = await asyncio.to_thread(_fetch_json, url, timeout_seconds)
+    except Exception as primary_error:
+        if not _is_fallback_eligible(primary_error):
+            raise
+        for provider in (_search_pubmed_sync, _search_openalex_sync, _search_crossref_sync):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.3:
+                break
+            try:
+                fallback_records = await asyncio.to_thread(provider, query, limit, min(remaining, timeout_seconds))
+            except (OSError, TimeoutError, ValueError):
+                continue
+            if fallback_records:
+                return bounded_context(fallback_records, context_chars)
+        raise primary_error
     container = payload.get('resultList') if isinstance(payload, dict) else None
     hits = container.get('result') if isinstance(container, dict) else None
     if not isinstance(hits, list):

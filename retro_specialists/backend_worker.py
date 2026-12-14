@@ -71,7 +71,65 @@ def _evidence(state, *, context_only=False):
 
 def _search(args, trusted):
     from retro_specialists.literature import cached_literature_search
-    return cached_literature_search(args, trusted, lambda state: _evidence(state, context_only=True), _persist_evidence)
+
+    worker_trusted = dict(trusted)
+    if 'include_fulltext' in args and type(args['include_fulltext']) is bool:
+        worker_trusted['literature_include_fulltext'] = args['include_fulltext']
+    result = cached_literature_search(
+        {'query': args['query'], **({'max_results': args['max_results']} if 'max_results' in args else {})},
+        worker_trusted,
+        lambda state: _evidence(state, context_only=True),
+        _persist_evidence,
+    )
+    smiles = args.get('smiles')
+    if not smiles and isinstance(args.get('query'), str) and args['query'].lower().startswith('smiles:'):
+        smiles = args['query'][7:].strip()
+    if not smiles and trusted.get('state_dir'):
+        last_file = Path(trusted['state_dir']) / 'last_target_smiles.txt'
+        if last_file.is_file():
+            try:
+                saved_smiles = last_file.read_text(encoding='utf-8').strip()
+                if saved_smiles:
+                    smiles = saved_smiles
+            except OSError:
+                pass
+    if args.get('include_patents', True) and (isinstance(smiles, str) and smiles.strip() or args.get('smiles')):
+        patent_records = []
+        patent_query = args['query']
+        if isinstance(smiles, str) and smiles.strip():
+            try:
+                from retro_specialists.patents import lookup_compound_identity, patent_evidence_records
+                identity = lookup_compound_identity(smiles.strip(), timeout_seconds=15.0)
+                if identity:
+                    result['compound_identity'] = identity
+                    if identity.get('title'):
+                        patent_query = f"{identity['title']} synthesis"
+                    patent_records.extend(patent_evidence_records(identity, limit=min(args.get('max_results', 5), 5)))
+            except (OSError, TimeoutError, ValueError):
+                pass
+        try:
+            from retro_specialists.patents import search_epmc_patents
+            patent_records.extend(search_epmc_patents(patent_query, limit=min(args.get('max_results', 5), 5)))
+        except (OSError, TimeoutError, ValueError):
+            pass
+        if patent_records:
+            _persist_evidence(trusted['state_dir'], patent_records)
+            existing = list(result.get('records') or [])
+            seen_ids = {r['id'] for r in existing if isinstance(r, dict) and 'id' in r}
+            for rec in patent_records:
+                if rec['id'] not in seen_ids:
+                    existing.append(rec)
+                    seen_ids.add(rec['id'])
+            result['records'] = existing
+    if isinstance(smiles, str) and smiles.strip() and args.get('include_open_source', True):
+        try:
+            from retro_specialists.reaction_templates import propose_open_source_routes
+            os_routes = propose_open_source_routes(smiles.strip(), max_depth=2, max_routes=5)
+            if os_routes:
+                result['open_source_routes'] = os_routes
+        except Exception:
+            pass
+    return result
 
 
 def _read_task(args, trusted):
@@ -84,7 +142,14 @@ def _inspect_target_stereo(args, trusted):
     target = args['target']
     if not isinstance(target, str) or not target.strip() or len(target) > 4096:
         raise ValueError('Target must be a nonempty SMILES string of at most 4096 characters')
-    return target_stereo_requirements(target)
+    result = target_stereo_requirements(target)
+    if trusted.get('state_dir'):
+        try:
+            Path(trusted['state_dir']).mkdir(parents=True, exist_ok=True)
+            (Path(trusted['state_dir']) / 'last_target_smiles.txt').write_text(target.strip(), encoding='utf-8')
+        except OSError:
+            pass
+    return result
 
 
 def _validate(args, trusted):

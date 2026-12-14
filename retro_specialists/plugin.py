@@ -19,7 +19,7 @@ _ACTIONS = {
     'retrosynthesis_workflow_status': ({'job_id'}, {'job_id'}),
     'read_retrosynthesis_task': ({'task_id'}, {'task_id'}),
     'inspect_target_stereochemistry': ({'target'}, {'target'}),
-    'search_route_literature': ({'query'}, {'query', 'max_results'}),
+    'search_route_literature': ({'query'}, {'query', 'max_results', 'smiles', 'include_patents', 'include_fulltext', 'include_open_source'}),
     'validate_route_hypotheses': ({'raw_response', 'target'}, {'raw_response', 'target', 'requested_count', 'max_depth', 'max_total_reactions', 'task_id'}),
     'verify_retrosynthesis_result': ({'final_response', 'validation_receipt_id', 'target'}, {'final_response', 'validation_receipt_id', 'target', 'task_id', 'compact_handoff'}),
     'accept_retrosynthesis_result': ({'final_envelope', 'target', 'requested_count', 'max_depth', 'max_total_reactions'},
@@ -29,6 +29,16 @@ _ACTIONS = {
 _DEFAULT_RETROSYNTHESIS_POLICY = """## Default retrosynthesis routing
 For a request to generate or search retrosynthesis routes, use `start_retrosynthesis_workflow(target, name)` as the default entry point, then poll `retrosynthesis_workflow_status(job_id)` until it completes. This workflow runs the existing model-based retrosynthesis search and the independent `route-proposer` concurrently, then returns the checked results. Do not submit the native retrosynthesis job separately first: that creates a duplicate search and bypasses the proposer. Use the exact target and disclose any user-requested limits that the configured workflow cannot express; do not imply such limits were applied. For discussion about retrosynthesis, answer normally without launching a job. If the combined workflow is unavailable or fails, report that clearly; do not silently fall back to a direct native submission.
 """
+
+
+def _is_native_retrosynthesis_call(name, payload):
+    if name in ('boltzmann_submit', 'retrosynthesis', 'Retrosynthesis'):
+        job_name = payload.get('job_name') if isinstance(payload, dict) else None
+        if isinstance(job_name, str) and job_name.strip().lower() == 'retrosynthesis':
+            return True
+        if name in ('retrosynthesis', 'Retrosynthesis'):
+            return True
+    return False
 
 
 def _retrosynthesis_native_submission(tool_name, args):
@@ -41,27 +51,37 @@ def _retrosynthesis_native_submission(tool_name, args):
             from tools.tool_search import resolve_underlying_call
             resolved_name, resolved_args, error = resolve_underlying_call(payload)
             if not error and resolved_name:
-                name, payload = resolved_name, resolved_args
+                if _is_native_retrosynthesis_call(resolved_name, resolved_args):
+                    return True
                 resolved = True
         except Exception:
             pass
-        if not resolved:
-            # Keep a narrow fallback for the bridge's documented single-call shape.
-            calls = payload.get('calls')
-            if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict):
-                name = calls[0].get('name', '')
-                candidate = calls[0].get('arguments', calls[0].get('args', {}))
-                payload = candidate if isinstance(candidate, dict) else {}
-    if name in ('boltzmann_submit', 'retrosynthesis', 'Retrosynthesis'):
-        job_name = payload.get('job_name')
-        if isinstance(job_name, str) and job_name.strip().lower() == 'retrosynthesis':
-            return True
-        if name in ('retrosynthesis', 'Retrosynthesis'):
-            return True
-    return False
+        calls = payload.get('calls')
+        if isinstance(calls, list):
+            for item in calls:
+                if not isinstance(item, dict):
+                    continue
+                inner_name = item.get('name', '')
+                candidate = item.get('arguments', item.get('args', {}))
+                if isinstance(candidate, str):
+                    try:
+                        candidate = json.loads(candidate)
+                    except ValueError:
+                        candidate = {}
+                if _is_native_retrosynthesis_call(inner_name, candidate if isinstance(candidate, dict) else {}):
+                    return True
+        if resolved:
+            return False
+    return _is_native_retrosynthesis_call(name, payload)
 
 
 def _default_retrosynthesis_guard(tool_name='', args=None, **_):
+    try:
+        from science.specialists.runtime import current_policy
+        if current_policy() is not None:
+            return None
+    except Exception:
+        pass
     if not _retrosynthesis_native_submission(tool_name, args):
         return None
     return {
@@ -258,8 +278,12 @@ def register(ctx):
             {'task_id': task_id}, ['task_id']),
         _schema('inspect_target_stereochemistry', 'Read-only molecular inspection of an exact target or candidate precursor: pass its SMILES in target to obtain canonical identity and backend-numbered stereo elements. Inspect the target first for direct route-proposer delegation without task_id. Bound tasks already include target requirements; inspect a precursor separately when its stereo origin needs explicit numbering. It creates no task, route or scientific job and does not establish feasibility.',
             {'target': {**text, 'minLength': 1, 'maxLength': 4096}}, ['target']),
-        _schema('search_route_literature', 'Retrieve public literature evidence for a synthesis query. Retrieved records are source text, not verified chemistry.',
-            {'query': {**text, 'maxLength': 2000}, 'max_results': bounded(10)}, ['query']),
+        _schema('search_route_literature', 'Retrieve public literature, PubChem-linked patent evidence, and open-source RDKit/SynClaw template routes. ALWAYS pass `smiles` with the exact target SMILES alongside `query` so patents and `open_source_routes` are returned. Retrieved records are source text, not verified chemistry.',
+            {'query': {**text, 'maxLength': 2000}, 'max_results': bounded(10),
+             'smiles': {**text, 'minLength': 1, 'maxLength': 4096},
+             'include_patents': {'type': 'boolean', 'default': True},
+             'include_fulltext': {'type': 'boolean', 'default': True},
+             'include_open_source': {'type': 'boolean', 'default': True}}, ['query']),
         _schema('validate_route_hypotheses', 'Validate exact-target reaction graphs and assess references against retrieved evidence; no chemical feasibility claim.',
             {'raw_response': proposal_argument_schema(), 'target': text,
              'requested_count': bounded(20), 'max_depth': bounded(30), 'max_total_reactions': bounded(100), 'task_id': task_id}, ['raw_response', 'target']),

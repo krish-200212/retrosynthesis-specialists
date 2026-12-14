@@ -48,14 +48,23 @@ def _reactions(route: dict) -> list[dict]:
     if not 1 <= len(route["reactions"]) <= 200:
         raise ValueError("Reaction count outside structural limit")
     result = []
-    for reaction in route["reactions"]:
+    for idx, reaction in enumerate(route["reactions"]):
         if not isinstance(reaction, dict) or set(reaction) != {"product", "reactants"}:
-            raise ValueError("Reaction must contain only product and reactants")
+            raise ValueError(f"Reaction must contain only product and reactants: reaction[{idx}]")
         precursors = reaction["reactants"]
         if not isinstance(precursors, list) or not 1 <= len(precursors) <= 32:
-            raise ValueError("Reaction needs a bounded nonempty precursor list")
-        result.append({"product": canonical_smiles(reaction["product"]),
-                       "reactants": sorted(canonical_smiles(item) for item in precursors)})
+            raise ValueError(f"Reaction needs a bounded nonempty precursor list: reaction[{idx}]")
+        try:
+            prod = canonical_smiles(reaction["product"])
+        except ValueError as exc:
+            raise ValueError(f"{exc}: reaction[{idx}].product = {reaction['product']!r}") from exc
+        canon_reactants = []
+        for r_idx, item in enumerate(precursors):
+            try:
+                canon_reactants.append(canonical_smiles(item))
+            except ValueError as exc:
+                raise ValueError(f"{exc}: reaction[{idx}].reactants[{r_idx}] = {item!r}") from exc
+        result.append({"product": prod, "reactants": sorted(canon_reactants)})
     return result
 
 
